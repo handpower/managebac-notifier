@@ -13,8 +13,19 @@ from models import Assignment, ChildProfile
 
 logger = logging.getLogger(__name__)
 
+_SUBJECT_PREFIX = re.compile(r"^(?:IB\s+(?:MYP|DP)\s+)+")
+_SUBJECT_SUFFIX = re.compile(r"\s*\(Grade \d+\).*$")
+
+
 def _current_year():
     return date.today().year
+
+
+def _clean_subject(class_name):
+    """'IB DP IB DP Chemistry  (Grade 11) B' -> 'Chemistry'"""
+    name = " ".join(class_name.split())
+    name = _SUBJECT_PREFIX.sub("", name)
+    return _SUBJECT_SUFFIX.sub("", name)
 
 
 class LoginError(Exception):
@@ -299,15 +310,11 @@ class ManageBacClient:
         title = title_link.get_text(strip=True)
         url = urljoin(self.base_url, title_link.get("href", ""))
 
-        # Subject/class name
+        # Subject/class name — the title link carries the same classes, so exclude it
         subject = ""
-        class_link = tile.select_one("a.f-truncate-item.link-dark")
+        class_link = tile.select_one("a.f-truncate-item.link-dark:not(.f-tile__title-link)")
         if class_link:
-            subject = class_link.get_text(strip=True)
-            # Strip common prefixes for brevity
-            subject = re.sub(r"^IB MYP\s+IB MYP\s+", "", subject)
-            subject = re.sub(r"^IB MYP\s+", "", subject)
-            subject = re.sub(r"\s*\(Grade \d+\)\s*[A-Z]?$", "", subject)
+            subject = _clean_subject(class_link.get_text(strip=True))
 
         # Tags — badge-label spans (e.g., Summative, Formative, Classwork)
         tags = []

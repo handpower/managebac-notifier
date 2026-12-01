@@ -3,9 +3,10 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+import pytest
 from bs4 import BeautifulSoup
 
-from scraper import ManageBacClient
+from scraper import ManageBacClient, _clean_subject
 
 FIXTURES_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fixtures")
 
@@ -57,3 +58,46 @@ class TestParseGrades:
         graded = [t for t in tasks if t.grades]
         for t in graded:
             assert t.status == "graded"
+
+
+# Markup as served since late 2026: the title link also carries
+# `f-truncate-item link-dark`, the same classes as the class link.
+TASK_TILE = """
+<div class="js-tasks">
+  <div class="f-tile f-tile--inline">
+    <a class="f-tile__title-link link-dark f-truncate-item"
+       href="/parent/classes/100/tasks/200?child=1">Structure 1.2.10 IMF and Chromatography - Lab</a>
+    {class_link}
+  </div>
+</div>
+"""
+CLASS_LINK = '<a class="f-truncate-item link-dark" href="/parent/classes/100">IB DP IB DP Chemistry  (Grade 11) B</a>'
+
+
+def _parse_tile(class_link):
+    soup = BeautifulSoup(TASK_TILE.format(class_link=class_link), "lxml")
+    client = ManageBacClient("https://example.com", "x", "x")
+    return client._parse_tasks(soup, "TestChild", "overdue")[0]
+
+
+class TestParseSubject:
+    def test_parse_tasks_title_link_shares_class_link_classes_subject_is_class_name(self):
+        task = _parse_tile(CLASS_LINK)
+        assert task.title == "Structure 1.2.10 IMF and Chromatography - Lab"
+        assert task.subject == "Chemistry"
+
+    def test_parse_tasks_tile_without_class_link_subject_is_empty_not_title(self):
+        task = _parse_tile("")
+        assert task.subject == ""
+
+    @pytest.mark.parametrize("class_name, expected", [
+        ("IB DP IB DP Chemistry  (Grade 11) B", "Chemistry"),
+        ("IB DP  English A: Language and Literature (Grade 11) -1", "English A: Language and Literature"),
+        ("IB DP Mathematics: Applications and Interpretation HL (Grade 11)",
+         "Mathematics: Applications and Interpretation HL"),
+        ("IB MYP IB MYP Sciences (Grade 9) A", "Sciences"),
+        ("IB MYP Mathematics: Standard (Grade 9) Std", "Mathematics: Standard"),
+        ("IB MYP Design (Grade 9)", "Design"),
+    ])
+    def test_clean_subject_ib_class_name_strips_programme_prefix_and_grade_suffix(self, class_name, expected):
+        assert _clean_subject(class_name) == expected
