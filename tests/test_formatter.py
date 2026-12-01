@@ -1,6 +1,8 @@
 from datetime import date, datetime
 
-from formatter import format_low_grade_alert, format_report, format_report_plain, _relative_due_label
+import formatter
+from formatter import (build_manage_keyboard, format_low_grade_alert, format_report,
+                       format_report_plain, split_overdue, _relative_due_label)
 from models import Assignment, ChildProfile
 
 
@@ -438,3 +440,56 @@ class TestLowGradeAlert:
         ]
         result = format_low_grade_alert(children, threshold=4)
         assert "\u2264 4" in result
+
+
+def _overdue_tasks(subject, days):
+    return [
+        Assignment(f"{subject} task {d}", subject, datetime(2026, 2, d, 8, 0), "overdue", "Alice",
+                   url=f"https://school.managebac.com/tasks/{d}")
+        for d in days
+    ]
+
+
+class TestOverdueLimit:
+    def test_split_overdue_subject_over_limit_keeps_newest_per_subject(self):
+        overdue = _overdue_tasks("Chemistry", [1, 2, 3, 4, 5]) + _overdue_tasks("Math", [6])
+        shown, older = split_overdue(overdue, per_subject=3)
+        assert [a.title for a in shown] == [
+            "Math task 6", "Chemistry task 5", "Chemistry task 4", "Chemistry task 3"]
+        assert [a.title for a in older] == ["Chemistry task 2", "Chemistry task 1"]
+
+    def test_format_report_subject_over_limit_counts_all_lists_newest_and_notes_rest(self, today):
+        children = [ChildProfile("Alice", "1", _overdue_tasks("Chemistry", [1, 2, 3, 4, 5]))]
+        report = format_report(children, today)
+        detail = report[report.index("Overdue"):]
+        assert "Overdue (5)" in detail
+        assert all(f"Chemistry task {d}" in detail for d in (3, 4, 5))
+        assert "Chemistry task 2" not in detail and "Chemistry task 1" not in detail
+        assert "另 2 份較早的逾期（最早 2/1）" in detail
+
+    def test_format_urgent_summary_subject_over_limit_counts_all_and_notes_rest(self, today):
+        children = [ChildProfile("Alice", "1", _overdue_tasks("Chemistry", [1, 2, 3, 4, 5]))]
+        report = format_report(children, today)
+        summary = report[:report.index("Overdue")]
+        assert "需要注意 (5)" in summary
+        assert "[Alice] [逾期] 另 2 份較早的逾期（最早 2/1）" in summary
+        assert "Chemistry task 2" not in summary
+
+    def test_format_report_plain_subject_over_limit_notes_rest(self, today):
+        children = [ChildProfile("Alice", "1", _overdue_tasks("Chemistry", [1, 2, 3, 4, 5]))]
+        plain = format_report_plain(children, today)
+        assert "Overdue (5):" in plain
+        assert "另 2 份較早的逾期（最早 2/1）" in plain
+        assert "Chemistry task 1" not in plain
+
+    def test_format_report_subject_within_limit_has_no_note(self, today):
+        children = [ChildProfile("Alice", "1", _overdue_tasks("Chemistry", [1, 2, 3]))]
+        assert "較早的逾期" not in format_report(children, today)
+
+    def test_build_manage_keyboard_subject_over_limit_offers_newest_only(self, today, monkeypatch):
+        monkeypatch.setattr(formatter, "load_ignored", lambda: {})
+        children = [ChildProfile("Alice", "1", _overdue_tasks("Chemistry", [1, 2, 3, 4, 5]))]
+        _, keyboard = build_manage_keyboard(children, today)
+        offered = [row[0]["callback_data"] for row in keyboard["inline_keyboard"]
+                   if row[0]["callback_data"].startswith("ign:")]
+        assert offered == ["ign:5", "ign:4", "ign:3"]

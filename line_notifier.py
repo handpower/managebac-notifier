@@ -1,12 +1,11 @@
 """LINE Messaging API push notification sender"""
 
 import logging
-from collections import defaultdict
 from datetime import date, timedelta
 
 import httpx
 
-from formatter import _relative_due_label
+from formatter import _relative_due_label, group_by_subject, older_overdue_note, split_overdue
 from models import Assignment, ChildProfile
 
 logger = logging.getLogger(__name__)
@@ -91,12 +90,15 @@ COLOR_DARK_RED = "#B02A37"
 def _build_summary_bubble(children, today, overdue_since=None):
     """Build a summary bubble listing overdue + due-soon items across all children"""
     items = []
+    total = 0
     for child in children:
         overdue = [a for a in child.assignments if a.is_overdue(today, since=overdue_since)]
+        shown, older = split_overdue(overdue)
         due_soon = [a for a in child.assignments if a.is_due_soon(today)]
+        total += len(overdue) + len(due_soon)
         child_short = child.name.split("(")[0].strip()
 
-        for a in overdue:
+        for a in shown:
             pin = "\U0001f4cc " if "Summative" in a.tags else ""
             items.append({
                 "label": "逾期",
@@ -104,6 +106,14 @@ def _build_summary_bubble(children, today, overdue_since=None):
                 "text": f"{pin}{a.subject}: {a.title}",
                 "child": child_short,
                 "due": a.due_date_str,
+            })
+        if older:
+            items.append({
+                "label": "逾期",
+                "color": COLOR_RED,
+                "text": older_overdue_note(older),
+                "child": child_short,
+                "due": "",
             })
         for a in due_soon:
             label = _relative_due_label(a, today)
@@ -121,31 +131,34 @@ def _build_summary_bubble(children, today, overdue_since=None):
 
     body_contents = []
     for item in items:
+        contents = [
+            {
+                "type": "text",
+                "text": f"[{item['label']}] {item['child']}",
+                "size": "xxs",
+                "color": item["color"],
+                "weight": "bold",
+            },
+            {
+                "type": "text",
+                "text": item["text"],
+                "size": "xs",
+                "wrap": True,
+                "color": "#333333",
+            },
+        ]
+        # The older-overdue note has no due date line
+        if item["due"]:
+            contents.append({
+                "type": "text",
+                "text": item["due"],
+                "size": "xxs",
+                "color": COLOR_GRAY,
+            })
         body_contents.append({
             "type": "box",
             "layout": "vertical",
-            "contents": [
-                {
-                    "type": "text",
-                    "text": f"[{item['label']}] {item['child']}",
-                    "size": "xxs",
-                    "color": item["color"],
-                    "weight": "bold",
-                },
-                {
-                    "type": "text",
-                    "text": item["text"],
-                    "size": "xs",
-                    "wrap": True,
-                    "color": "#333333",
-                },
-                {
-                    "type": "text",
-                    "text": item["due"],
-                    "size": "xxs",
-                    "color": COLOR_GRAY,
-                },
-            ],
+            "contents": contents,
             "margin": "lg",
         })
 
@@ -158,7 +171,7 @@ def _build_summary_bubble(children, today, overdue_since=None):
             "contents": [
                 {
                     "type": "text",
-                    "text": f"\u26a0\ufe0f 需要注意 ({len(items)})",
+                    "text": f"\u26a0\ufe0f 需要注意 ({total})",
                     "weight": "bold",
                     "size": "lg",
                     "color": "#FFFFFF",
@@ -193,7 +206,7 @@ def _build_child_bubble(child, today, upcoming_days=3, overdue_since=None,
 
     if overdue:
         body_contents.append(_section_header(f"Overdue ({len(overdue)})", COLOR_RED))
-        body_contents.extend(_task_list_by_subject(overdue))
+        body_contents.extend(_task_list_by_subject(*split_overdue(overdue)))
 
     if upcoming:
         if overdue:
@@ -240,14 +253,11 @@ def _section_header(text, color):
     }
 
 
-def _task_list_by_subject(assignments):
+def _task_list_by_subject(assignments, older=()):
     """Group tasks by subject and return Flex components"""
-    by_subject = defaultdict(list)
-    for a in assignments:
-        by_subject[a.subject or "Other"].append(a)
-
+    older_by_subject = group_by_subject(older)
     components = []
-    for subject, tasks in by_subject.items():
+    for subject, tasks in group_by_subject(assignments).items():
         components.append({
             "type": "text",
             "text": subject,
@@ -291,6 +301,14 @@ def _task_list_by_subject(assignments):
                     },
                 ],
                 "spacing": "sm",
+                "margin": "sm",
+            })
+        if subject in older_by_subject:
+            components.append({
+                "type": "text",
+                "text": f"… {older_overdue_note(older_by_subject[subject])}",
+                "size": "xxs",
+                "color": COLOR_GRAY,
                 "margin": "sm",
             })
     return components
