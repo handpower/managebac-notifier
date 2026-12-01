@@ -17,8 +17,31 @@ _SUBJECT_PREFIX = re.compile(r"^(?:IB\s+(?:MYP|DP)\s+)+")
 _SUBJECT_SUFFIX = re.compile(r"\s*\(Grade \d+\).*$")
 
 
+# Safety cap for following "Show More" pagination (10 tasks per page)
+_MAX_PAGES = 20
+
+
 def _current_year():
     return date.today().year
+
+
+def _shift_year(moment, years):
+    try:
+        return moment.replace(year=moment.year + years)
+    except ValueError:  # Feb 29 outside a leap year
+        return moment.replace(year=moment.year + years, day=28)
+
+
+def _roll_back_years(tasks):
+    """The overdue view lists tasks newest first without years, so a task due over a year ago
+    parses into this year: move its date back until it is not after the task listed before it."""
+    newer = None
+    for task in tasks:
+        if task.due_date is None:
+            continue
+        while newer is not None and task.due_date.date() > newer.date():
+            task.due_date = _shift_year(task.due_date, -1)
+        newer = task.due_date
 
 
 def _clean_subject(class_name):
@@ -237,26 +260,11 @@ class ManageBacClient:
 
         self._switch_child(child.managebac_id)
 
-        assignments = []
+        overdue_tasks = self._fetch_all_pages("overdue", child.name)
+        _roll_back_years(overdue_tasks)
+        upcoming_tasks = self._fetch_all_pages("upcoming", child.name)
 
-        # Fetch overdue tasks
-        overdue_url = f"{self.base_url}/parent/tasks_and_deadlines?view=overdue"
-        logger.info(f"Fetching overdue tasks: {overdue_url}")
-        resp = self.client.get(overdue_url)
-        resp.raise_for_status()
-        overdue_soup = BeautifulSoup(resp.text, "lxml")
-        overdue_tasks = self._parse_tasks(overdue_soup, child.name, "overdue")
-        assignments.extend(overdue_tasks)
-
-        # Fetch upcoming tasks
-        upcoming_url = f"{self.base_url}/parent/tasks_and_deadlines?view=upcoming"
-        logger.info(f"Fetching upcoming tasks: {upcoming_url}")
-        resp = self.client.get(upcoming_url)
-        resp.raise_for_status()
-        upcoming_soup = BeautifulSoup(resp.text, "lxml")
-        upcoming_tasks = self._parse_tasks(upcoming_soup, child.name, "upcoming")
-
-        # Filter upcoming to only include tasks within upcoming_days
+        assignments = list(overdue_tasks)
         today = date.today()
         for task in upcoming_tasks:
             if task.is_upcoming(today, upcoming_days):
@@ -268,6 +276,22 @@ class ManageBacClient:
             f"{len([a for a in assignments if a.is_upcoming(today, upcoming_days)])} upcoming)"
         )
         return assignments
+
+    def _fetch_all_pages(self, view, child_name):
+        """Fetch every page of a tasks_and_deadlines view; each page but the last has "Show More"."""
+        tasks = []
+        for page in range(1, _MAX_PAGES + 1):
+            url = f"{self.base_url}/parent/tasks_and_deadlines?view={view}&page={page}"
+            logger.debug(f"Fetching {view} tasks: {url}")
+            resp = self.client.get(url)
+            resp.raise_for_status()
+            soup = BeautifulSoup(resp.text, "lxml")
+            tasks.extend(self._parse_tasks(soup, child_name, view))
+            if not soup.select_one("a.btn-show-more"):
+                logger.info(f"Fetched {len(tasks)} {view} tasks from {page} page(s)")
+                return tasks
+        logger.warning(f"Stopped after {_MAX_PAGES} pages of {view} tasks; the list may be incomplete")
+        return tasks
 
     def get_graded_assignments(self, child):
         """Fetch past assignments that have criteria grades"""
@@ -428,9 +452,11 @@ class ManageBacClient:
                 parsed = datetime.strptime(f"{month_str} {day_str} {_current_year()}", "%b %d %Y")
             except ValueError:
                 return None
-        # Overdue tasks can't be in the future — adjust year if needed
+        # Overdue tasks can't be in the future, upcoming ones can't be in the past
         if parsed and view == "overdue" and parsed.date() > date.today():
-            parsed = parsed.replace(year=_current_year() - 1)
+            parsed = _shift_year(parsed, -1)
+        elif parsed and view == "upcoming" and parsed.date() < date.today():
+            parsed = _shift_year(parsed, 1)
         return parsed
 
     def _save_page(self, resp, output_dir, name):
